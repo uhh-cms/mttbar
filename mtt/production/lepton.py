@@ -2,6 +2,8 @@
 """
 Column producers related to leptons.
 """
+from __future__ import annotations
+
 from columnflow.columnar_util import set_ak_column
 from columnflow.production import Producer, producer
 from columnflow.util import maybe_import
@@ -22,16 +24,25 @@ maybe_import("coffea.nanoevents.methods.nanoaod")
         "Lepton.*",
     },
 )
-def choose_lepton(self: Producer, events: ak.Array, **kwargs) -> ak.Array:
+def choose_lepton(
+    self: Producer,
+    events: ak.Array,
+    muon_indices: ak.Array | None = None,
+    electron_indices: ak.Array | None = None,
+    **kwargs
+) -> ak.Array:
     """
     Choose either muon or electron as the main lepton per event
     based on `channel_id` information and write it to a new column
     `Lepton`.
     """
+    # restrict to the selected objects if indices are given (selection time);
+    # after reduction the collections already contain only selected objects
+    muons = events.Muon if muon_indices is None else events.Muon[muon_indices]
+    electrons = events.Electron if electron_indices is None else events.Electron[electron_indices]
 
-    # extract only LV columns
-    muon = events.Muon[["pt", "eta", "phi", "mass"]]
-    electron = events.Electron[["pt", "eta", "phi", "mass"]]
+    muon = muons[["pt", "eta", "phi", "mass"]]
+    electron = electrons[["pt", "eta", "phi", "mass"]]
 
     # choose either muons or electrons based on channel ID
     lepton = ak.concatenate([

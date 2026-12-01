@@ -512,7 +512,12 @@ def lepton_selection(
 
     # multiplex Muon/Electron to a single Lepton collection
     # based on channel_id
-    events = self[choose_lepton](events, **kwargs)
+    events = self[choose_lepton](
+        events,
+        muon_indices=merged_objects["Muon"]["Muon"],
+        electron_indices=merged_objects["Electron"]["Electron"],
+        **kwargs,
+    )
 
     # build and return selection results plus new columns
     return events, SelectionResult(
@@ -520,3 +525,44 @@ def lepton_selection(
         objects=merged_objects,
         aux=merged_aux,
     )
+
+@selector(
+    uses={"channel_id"},
+    produces={
+        "lepton_pfiso_id", "lepton_mvaiso_wp80",
+        "lepton_reliso03_all", "lepton_reliso03_chg", "lepton_reliso04_all", "lepton_minireliso_all",
+    },
+)
+def lepton_iso_aux(
+    self: Selector,
+    events: ak.Array,
+    muon_indices: ak.Array,
+    electron_indices: ak.Array,
+    **kwargs,
+) -> ak.Array:
+    """Alternative isolation variables of the selected lepton (study only, no selection applied)."""
+    is_mu = events.channel_id == self.config_inst.get_channel("mu").id
+    is_e = events.channel_id == self.config_inst.get_channel("e").id
+    mu = ak.firsts(events.Muon[muon_indices])
+    el = ak.firsts(events.Electron[electron_indices])
+
+    def pick(mu_val, el_val, fill, dtype):
+        out = ak.where(is_mu, ak.fill_none(mu_val, fill), ak.where(is_e, ak.fill_none(el_val, fill), fill))
+        return ak.values_astype(out, dtype)
+
+    events = set_ak_column(events, "lepton_pfiso_id", pick(mu.pfIsoId, -1, -1, np.int8))
+    events = set_ak_column(events, "lepton_mvaiso_wp80", pick(-1, el.mvaIso_WP80, -1, np.int8))
+    for name, field in [
+        ("lepton_reliso03_all", "pfRelIso03_all"),
+        ("lepton_reliso03_chg", "pfRelIso03_chg"),
+        ("lepton_reliso04_all", "pfRelIso04_all"),
+        ("lepton_minireliso_all", "miniPFRelIso_all"),
+    ]:
+        events = set_ak_column(events, name, pick(mu[field], el[field], -1.0, np.float32))
+    return events
+
+
+@lepton_iso_aux.init
+def lepton_iso_aux_init(self: Selector) -> None:
+    self.uses |= {f"Muon.{f}" for f in ("pfIsoId", "pfRelIso03_all", "pfRelIso03_chg", "pfRelIso04_all", "miniPFRelIso_all")}
+    self.uses |= {f"Electron.{f}" for f in ("mvaIso_WP80", "pfRelIso03_all", "pfRelIso03_chg", "pfRelIso04_all", "miniPFRelIso_all")}

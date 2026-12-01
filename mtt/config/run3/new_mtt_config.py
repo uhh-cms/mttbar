@@ -627,8 +627,25 @@ def add_new_config(
                 "wp": cfg.x.toptag_wp.GloParTv3.tight if year in [2024, 2025, 2026] else cfg.x.toptag_wp.particle_net.tight,  # noqa: E501
             },
             "delta_r_lep": 0.8,
+            **({
+                "leptontagger": {
+                    "column": [
+                        "globalParT3_TopbWev",
+                        "globalParT3_TopbWmv",
+                        "globalParT3_QCD",
+                    ],
+                },
+            } if year in [2024, 2025, 2026] else {}),
         },
     })
+    cfg.x.lepton_iso_mode = "study"            # no iso, no b-tag gating, everything flagged
+    cfg.x.lepton_iso_ml_wp = 0.99              # read by the categorizers (WP change = ProduceColumns only)
+    cfg.x.category_iso_modes = ("2d", "union")  # modes that get categories (default as shown)
+    cfg.x.ml_iso_mode = "2d"                    # only if the ML stage is used
+    # cfg.x.category_view = "nominal"             # preset "nominal" / "slim", or:
+    cfg.x.category_groups = ("lepton", "regime", "topology", "chi2", "n_bjets")   # any subset, lepton + regime required
+    cfg.x.lepton_iso_fallback = {"kind": "auto", "pfiso_min": 4}   # for the *_fb modes
+    # optional: category_fail_groups, category_jet_bins
 
     # MET selection parameters
     cfg.x.met_selection = DotDict.wrap({
@@ -1498,7 +1515,7 @@ def add_new_config(
 
             # AK4 jets
             "{Jet,BJet,LightJet,LooseJet}.{pt,eta,phi,mass,btagDeepFlavB,hadronFlavour,btagUParTAK4B}",
-            "Jet.rawFactor",
+            "Jet.rawFactor", "lepton_jet_dr", "lepton_jet_ptrel",
 
             # AK8 jets
             "{FatJet,FatJetTopTag,FatJetTopTagDeltaRLepton}.{pt,eta,phi,mass,rawFactor}",
@@ -1507,6 +1524,18 @@ def add_new_config(
             "{FatJet,FatJetTopTag,FatJetTopTagDeltaRLepton}.{tau1,tau2,tau3}",
             "FatJetTopTagDeltaRLepton.msoftdrop",
             "FatJetTopTagDeltaRLepton.deepTagDeltaRLeptonMD_TvsQCD",
+
+            # leptonic AK8 tagging
+            "lepton_ak8_score", "lepton_ak8_dr", "lepton_ak8_pt", "lepton_ak8_matched", "lepton_2d_pass",
+            "gen_e_class", "gen_e_top_pt", "gen_e_dr_b",
+            "gen_mu_class", "gen_mu_top_pt", "gen_mu_dr_b",
+            "n_sel_e", "n_sel_mu", "n_veto_mu",
+            "sel_e_pt", "sel_mu_pt",
+            "lepton_reliso03_all", "pfRelIso03_all",
+            "lepton_reliso03_chg", "pfRelIso03_chg",
+            "lepton_reliso04_all", "pfRelIso04_all",
+            "lepton_minireliso_all", "miniPFRelIso_all",
+            "lepton_pfiso_id", "lepton_mvaiso_wp80",
 
             # generator quantities
             "Generator.*",

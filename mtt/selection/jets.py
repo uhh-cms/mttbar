@@ -3,14 +3,15 @@
 Selection involving jets and MET.
 """
 
+from columnflow.columnar_util import set_ak_column
 from columnflow.production.cms.jet import fatjet_id, jet_id
 from columnflow.production.util import attach_coffea_behavior
 from columnflow.selection import SelectionResult, Selector, selector
 from columnflow.util import maybe_import
 
+from mtt.calibration import jets
 from mtt.production.lepton import choose_lepton
 from mtt.selection.general import jet_energy_shifts
-from mtt.selection.lepton import lepton_selection
 from mtt.selection.util import masked_sorted_indices
 
 np = maybe_import("numpy")
@@ -204,7 +205,7 @@ def top_tagged_jets(
     sel_all_had_veto = (ak.sum(fatjet_mask_toptag, axis=-1) < 2)
 
     # get main lepton
-    events = self[choose_lepton](events, **kwargs)
+    # events = self[choose_lepton](events, **kwargs)
     lepton = events["Lepton"]
 
     # separation from main lepton
@@ -261,6 +262,72 @@ def top_tagged_jets_init(self: Selector) -> None:
 
 
 @selector(
+    uses={attach_coffea_behavior, "channel_id", "Lepton.*"},
+    produces={
+        "lepton_ak8_score", "lepton_ak8_dr", "lepton_ak8_pt", "lepton_ak8_matched",
+    },
+)
+def lepton_ak8_ml_score(
+    self: Selector,
+    events: ak.Array,
+    **kwargs,
+) -> ak.Array:
+    """
+    Stores the GloParT leptonic-top score of the baseline AK8 jet closest to the selected
+    lepton (no selection applied). Conventions for "undefined" cases: score = -1, dr = 99,
+    pt = 0, matched = False.
+    """
+    events = self[attach_coffea_behavior](events, **kwargs)
+    sel_params = self.config_inst.x.jet_selection.ak8
+    fatjet = events[sel_params.column]
+    leptons = events.Lepton
+    col_e, col_m, col_qcd = sel_params.leptontagger.column
+
+    # baseline AK8 jets, same cuts as in top_tagged_jets
+    fatjet_mask = (
+        (fatjet.pt > sel_params.min_pt.baseline) &
+        (abs(fatjet.eta) < sel_params.max_abseta)
+    )
+
+    # closest baseline AK8 jet to the selected lepton
+    delta_r = ak.firsts(fatjet.metric_table(leptons), axis=-1)
+    delta_r = ak.where(fatjet_mask, delta_r, 99.0)
+    closest = ak.argmin(delta_r, axis=-1, keepdims=True)
+    best_dr = ak.firsts(delta_r[closest])
+    best_jet = ak.firsts(fatjet[closest])
+
+    # score = (e + mu) / (e + mu + qcd)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        score = (
+            (best_jet[col_e] + best_jet[col_m]) /
+            (best_jet[col_e] + best_jet[col_m] + best_jet[col_qcd])
+        )
+
+    # no defined lepton, no jet, or undefined score -> fill with the conventions
+    is_defined = events.channel_id != 0
+    best_dr = ak.where(is_defined, ak.fill_none(best_dr, 99.0), 99.0)
+    score = ak.fill_none(score, -1.0)
+    score = ak.where(is_defined & ~np.isnan(score), score, -1.0)
+    pt = ak.where(is_defined, ak.fill_none(best_jet.pt, 0.0), 0.0)
+    matched = best_dr < sel_params.delta_r_lep
+
+    events = set_ak_column(events, "lepton_ak8_score", ak.values_astype(score, np.float32))
+    events = set_ak_column(events, "lepton_ak8_dr", ak.values_astype(best_dr, np.float32))
+    events = set_ak_column(events, "lepton_ak8_pt", ak.values_astype(pt, np.float32))
+    events = set_ak_column(events, "lepton_ak8_matched", matched)
+    return events
+
+
+@lepton_ak8_ml_score.init
+def lepton_ak8_ml_score_init(self: Selector) -> None:
+    sel_params = self.config_inst.x.jet_selection.ak8
+    for var in ["pt", "eta", "phi", "mass"]:
+        self.uses.add(f"{sel_params.column}.{var}")
+    for col in sel_params.leptontagger.column:
+        self.uses.add(f"{sel_params.column}.{col}")
+
+
+@selector(
     uses={
         "event",
         "PuppiMET.pt",
@@ -308,17 +375,15 @@ def met_selection(
 @selector(
     uses={
         attach_coffea_behavior,
-        lepton_selection,
+        "channel_id", "pt_regime", "Lepton.*",
         "Jet.pt", "Jet.eta", "Jet.phi", "Jet.mass",
-        "Muon.pt", "Muon.eta", "Muon.phi", "Muon.mass",
-        "Electron.pt", "Electron.eta", "Electron.phi", "Electron.mass",
     },
+    produces={"lepton_jet_dr", "lepton_jet_ptrel"},
     exposed=True,
 )
 def lepton_jet_2d_selection(
     self: Selector,
     events: ak.Array,
-    lepton_results: SelectionResult,
     **kwargs,
 ) -> tuple[ak.Array, SelectionResult]:
     """
@@ -340,80 +405,44 @@ def lepton_jet_2d_selection(
     """
     sel_params = self.config_inst.x.lepton_jet_iso
 
-    # ensure lepton selection was run
-    events, _ = self[lepton_selection](events, **kwargs)
-
     # select jets
     jets_mask = (events.Jet.pt > sel_params.min_pt)
     jets = events.Jet[jets_mask]
 
-    ch_e = self.config_inst.get_channel("e")
-    ch_m = self.config_inst.get_channel("mu")
+    # selected lepton: one record per event (zero-filled if there is none)
+    leptons = events.Lepton
 
-    selections = {}
-    for ch, route in [
-        (ch_e, "Electron"),
-        (ch_m, "Muon"),
-    ]:
-        lepton_indices = lepton_results.objects[route][route]
+    lepton_jet_deltar = ak.firsts(jets.metric_table(leptons), axis=-1)
+    # closest jet in delta R. Note: `jets` is already masked, so use the index of the
+    # minimum directly instead of masking the indices a second time.
+    closest_idx = ak.argmin(lepton_jet_deltar, axis=-1, keepdims=True)
+    lepton_closest_jet = ak.firsts(jets[closest_idx])
 
-        # if chunk contains no leptons, return early
-        # (seems awkward is unable to handle arrays where
-        # every entry is masked here)
-        if len(ak.flatten(lepton_indices)) == 0:
-            selections[ch.id] = ak.ones_like(events.event, dtype=bool)
-            continue
+    # veto events where there is a jet too close to the lepton
+    sel = ak.all(lepton_jet_deltar > sel_params.min_delta_r, axis=-1)
 
-        leptons = ak.firsts(events[route][lepton_indices])
-        lepton_jet_deltar = ak.firsts(jets.metric_table(leptons), axis=-1)
+    # but keep events where the perpendicular lepton momentum relative
+    # to the jet is sufficiently large
+    lepton_3d = leptons.to_Vector3D()
+    jet_3d = lepton_closest_jet.to_Vector3D()
+    pt_rel = lepton_3d.cross(jet_3d).p / jet_3d.p
+    sel = ak.where(pt_rel > sel_params.min_pt_rel, True, sel)
 
-        lepton_closest_jet = ak.firsts(
-            jets[masked_sorted_indices(jets_mask, lepton_jet_deltar, ascending=True)],
-        )
-
-        # veto events where there is a jet too close to the lepton
-        sel = ak.all(lepton_jet_deltar > sel_params.min_delta_r, axis=-1)
-
-        # but keep events where the perpendicular lepton momentum relative
-        # to the jet is sufficiently large
-        # convert vectors to 3D vectors (due to bug in 'vector' library?)
-        # pt_rel = leptons.cross(lepton_closest_jet).p / lepton_closest_jet.p
-        lepton_3d = leptons.to_Vector3D()
-        jet_3d = lepton_closest_jet.to_Vector3D()
-        pt_rel = lepton_3d.cross(jet_3d).p / jet_3d.p
-        sel = ak.where(
-            pt_rel > sel_params.min_pt_rel,
-            True,
-            sel,
-        )
-
-        selections[ch.id] = sel
-
-    channel_id = events.channel_id
-    is_highpt = (lepton_results.x.pt_regime == 2)
-
-    # combine muon and electron selection depending on the channel
-    sel_lepton = ak.ones_like(events.event, dtype=bool)
-    for ch in [ch_e, ch_m]:
-        sel_lepton = ak.where(
-            channel_id == ch.id,
-            selections[ch.id],
-            sel_lepton,
-        )
-
-    # only apply selection in high pt regime
-    sel_lepton = ak.where(
-        is_highpt,
-        sel_lepton,
-        True,
-    )
+    # only apply in the high-pt regime, and only where the lepton channel is defined
+    is_defined = events.channel_id != 0
+    sel = ak.where((events.pt_regime == 2) & is_defined, sel, True)
 
     # include undefined events in selection
-    sel_lepton = ak.fill_none(sel_lepton, True)
+    sel = ak.fill_none(sel, True)
 
-    # build and return selection results plus new columns
-    return events, SelectionResult(
-        steps={
-            "JetLepton2DCut": sel_lepton,
-        },
-    )
+    # diagnostic columns (do not affect the selection): dR to the nearest jet and pt_rel to it
+    # fill values: dR = 99 and pt_rel = -1 if there is no jet, no lepton, or the value is not finite
+    dr_min = ak.fill_none(ak.min(lepton_jet_deltar, axis=-1), 99.0)
+    pt_rel_diag = ak.fill_none(pt_rel, -1.0)
+    pt_rel_diag = ak.where(np.isfinite(pt_rel_diag), pt_rel_diag, -1.0)
+    dr_min = ak.where(is_defined, dr_min, 99.0)
+    pt_rel_diag = ak.where(is_defined, pt_rel_diag, -1.0)
+    events = set_ak_column(events, "lepton_jet_dr", dr_min, value_type=np.float32)
+    events = set_ak_column(events, "lepton_jet_ptrel", pt_rel_diag, value_type=np.float32)
+
+    return events, SelectionResult(steps={"JetLepton2DCut": sel})

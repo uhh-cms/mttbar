@@ -9,7 +9,7 @@ from functools import reduce
 from operator import and_
 
 import law
-from columnflow.columnar_util import EMPTY_FLOAT
+from columnflow.columnar_util import EMPTY_FLOAT, set_ak_column
 from columnflow.production.categories import category_ids
 from columnflow.production.processes import process_ids
 from columnflow.selection import SelectionResult, Selector, selector
@@ -20,14 +20,17 @@ from mtt.selection.cleanup import cleanup, get_weights_and_no_sel_mask
 from mtt.selection.cutflow_features import cutflow_features
 from mtt.selection.data_trigger_veto import data_trigger_veto
 from mtt.selection.general import jet_energy_shifts
+from mtt.selection.gen_truth import lepton_gen_truth
 from mtt.selection.hists import mtt_selection_hists
 from mtt.selection.jets import (
     jet_selection,
+    lepton_ak8_ml_score,
     lepton_jet_2d_selection,
     met_selection,
     top_tagged_jets,
 )
-from mtt.selection.lepton import lepton_selection
+from mtt.selection.lepton import lepton_selection, lepton_iso_aux
+from mtt.selection.lepton_iso import lepton_iso_pass
 from mtt.selection.qcd_spikes import qcd_spikes
 from mtt.selection.stats import mtt_increment_stats, mtt_selection_step_stats
 from mtt.util import has_tag, record_calls
@@ -55,8 +58,10 @@ logger = law.logger.get_logger(__name__)
         mtt_selection_step_stats,
         mtt_increment_stats,
         mtt_selection_hists,
+        lepton_iso_aux,
     },
     produces={
+        "lepton_2d_pass",
         cleanup,
         lepton_selection,
         jet_selection,
@@ -71,6 +76,7 @@ logger = law.logger.get_logger(__name__)
         mtt_selection_step_stats,
         mtt_increment_stats,
         mtt_selection_hists,
+        lepton_iso_aux,
     },
     shifts={
         jet_energy_shifts,
@@ -84,8 +90,6 @@ def ttbar_res_sel(
     hists: DotDict[str, hist.Hist],
     **kwargs,
 ) -> tuple[ak.Array, SelectionResult]:
-    logger.warning("IMPORTANT WARNING INCOMING!!!!!")
-    logger.warning("DID YOU REMEMBER TO REMOVE THE n_jets AND n_bjets CATEGORIES FROM THE CONFIG FILE??????!!!")
     run_list = []
     with record_calls(self, run_list):
         # perform cleanup steps:
@@ -96,6 +100,13 @@ def ttbar_res_sel(
         events, lepton_results = self[lepton_selection](events, **kwargs)
         results += lepton_results
 
+        events = self[lepton_iso_aux](
+            events,
+            muon_indices=lepton_results.objects["Muon"]["Muon"],
+            electron_indices=lepton_results.objects["Electron"]["Electron"],
+            **kwargs,
+        )
+
         # jet selection
         events, jet_results = self[jet_selection](events, **kwargs)
         results += jet_results
@@ -105,12 +116,19 @@ def ttbar_res_sel(
         results += met_results
 
         # jet-lepton 2D cut
-        events, lepton_jet_2d_results = self[lepton_jet_2d_selection](events, lepton_results, **kwargs)
+        events, lepton_jet_2d_results = self[lepton_jet_2d_selection](events, **kwargs)
         results += lepton_jet_2d_results
+
+        # gen truth for the first selected lepton (MC only, no selection applied)
+        if self.dataset_inst.is_mc and self.config_inst.x("lepton_gen_truth", False):
+            events = self[lepton_gen_truth](events, lepton_results=lepton_results, **kwargs)
 
         # all-hadronic veto
         events, top_tagged_jets_results = self[top_tagged_jets](events, **kwargs)
         results += top_tagged_jets_results
+
+        if self.config_inst.x.year in [2024, 2025, 2026]:
+            events = self[lepton_ak8_ml_score](events, **kwargs)
 
         if self.dataset_inst.has_tag("is_qcd"):
             events, qcd_sel_results = self[qcd_spikes](events, **kwargs)
@@ -124,73 +142,54 @@ def ttbar_res_sel(
         events, results = self[get_weights_and_no_sel_mask](events, results, **kwargs)
         results.steps["cleanup"] = results.steps.cleanup & results.steps["no_sel_mask"]
 
-        results.steps["all_but_trigger_and_2d_iso"] = (
-            results.steps.cleanup &
-            results.steps.Lepton &
-            results.steps.DileptonVeto &
-            results.steps.Jet &
-            results.steps.BJet &
-            results.steps.MET &
-            results.steps.AllHadronicVeto
+        # isolation steps stay available as separate steps (for cutflows and categories),
+        # but are kept out of the base event mask so several approaches can be combined later
+        non_gating_steps = ["JetLepton2DCut", "BJet"]
+
+        # gating mask without the iso steps (computed before the composite steps exist)
+        core_event = reduce(
+            and_,
+            [mask for name, mask in results.steps.items() if name not in non_gating_steps],
         )
 
-        results.steps["all_but_trigger"] = (
-            results.steps.all_but_trigger_and_2d_iso &
-            results.steps.JetLepton2DCut
-        )
+        # steps entering the composite "all_but_*" selections
+        core_names = [
+            "cleanup", "Lepton", "DileptonVeto", "LeptonTrigger",
+            "Jet", "BJet", "MET", "JetLepton2DCut", "AllHadronicVeto",
+        ]
+        if self.dataset_inst.has_tag("is_qcd"):
+            core_names.append("QCDSpikes")
+        if not self.dataset_inst.is_mc:
+            core_names.append("TriggerVeto")
 
-        results.steps["all_but_2d_iso"] = (
-            results.steps.cleanup &
-            results.steps.Lepton &
-            results.steps.DileptonVeto &
-            results.steps.LeptonTrigger &
-            results.steps.Jet &
-            results.steps.BJet &
-            results.steps.MET &
-            results.steps.JetLepton2DCut &
-            results.steps.AllHadronicVeto
-        )
+        def all_but(*skip):
+            return reduce(and_, [results.steps[n] for n in core_names if n not in skip])
 
-        results.steps["all_but_trigger_and_bjet"] = (
-            results.steps.cleanup &
-            results.steps.Lepton &
-            results.steps.DileptonVeto &
-            results.steps.Jet &
-            results.steps.MET &
-            results.steps.JetLepton2DCut &
-            results.steps.AllHadronicVeto
-        )
+        results.steps["all_but_trigger_and_2d_iso"] = all_but("LeptonTrigger", "JetLepton2DCut")
+        results.steps["all_but_trigger"] = all_but("LeptonTrigger")
+        results.steps["all_but_2d_iso"] = all_but("JetLepton2DCut")  # definition fixed
+        results.steps["all_but_trigger_and_bjet"] = all_but("LeptonTrigger", "BJet")
+        results.steps["all_but_bjet"] = all_but("BJet")
+        results.steps["all"] = all_but()
 
-        results.steps["all_but_bjet"] = (
-            results.steps.all_but_trigger_and_bjet &
-            results.steps.LeptonTrigger
-        )
+        # store the 2D result per event (always, whatever the iso mode)
+        events = set_ak_column(events, "lepton_2d_pass", results.steps["JetLepton2DCut"])
 
-        for step in [
-            "all_but_trigger_and_2d_iso",
-            "all_but_trigger",
-            "all_but_2d_iso",
-            "all_but_trigger_and_bjet",
-            "all_but_bjet",
-        ]:
-            if self.dataset_inst.has_tag("is_qcd"):
-                results.steps[step] = (
-                    results.steps[step] &
-                    results.steps.QCDSpikes
-                )
-            if not self.dataset_inst.is_mc:
-                results.steps[step] = (
-                    results.steps[step] &
-                    results.steps.TriggerVeto
-                )
+        # combined event selection
+        iso_mode = self.config_inst.x.lepton_iso_mode
+        iso_mode = self.config_inst.x.lepton_iso_mode
+        if iso_mode == "study":
+            iso_ok = ak.ones_like(events.event, dtype=bool)
+        elif iso_mode == "2d":
+            iso_ok = results.steps["JetLepton2DCut"]
+        else:
+            iso_ok = lepton_iso_pass(
+                events, iso_mode, self.config_inst.x.lepton_iso_ml_wp,
+                fallback=self.config_inst.get_aux("lepton_iso_fallback", None),
+                mu_channel_id=self.config_inst.get_channel("mu").id,
+            )
 
-        results.steps["all"] = (
-            results.steps.all_but_bjet &
-            results.steps.BJet
-        )
-
-        # combined event selection after all steps
-        event_sel = reduce(and_, results.steps.values())
+        event_sel = core_event & iso_ok
         results.event = event_sel
 
         for step, sel in results.steps.items():
@@ -198,7 +197,7 @@ def ttbar_res_sel(
             logger.info(f"{step}: {n_sel}")
 
         n_sel = ak.sum(event_sel, axis=-1)
-        if n_sel - ak.sum(results.steps["all"]) != 0:
+        if iso_mode == "2d" and n_sel - ak.sum(all_but("BJet")) != 0:
             logger.info(f"__all__: {n_sel}")
             logger.warning(
                 "Number of events passing combined selection does not match number of events passing "
@@ -252,6 +251,10 @@ def ttbar_res_sel_init(self: Selector) -> None:
     if hasattr(self, "dataset_inst") and self.dataset_inst.has_tag("is_qcd"):
         self.uses |= {qcd_spikes}
         self.produces |= {qcd_spikes}
+        
+    if self.config_inst.x.year in [2024, 2025, 2026]:
+        self.uses.add(lepton_ak8_ml_score)
+        self.produces.add(lepton_ak8_ml_score)
 
     if hasattr(self, "dataset_inst") and not self.dataset_inst.is_mc:
         self.uses |= {data_trigger_veto}
@@ -260,3 +263,7 @@ def ttbar_res_sel_init(self: Selector) -> None:
     if self.dataset_inst.is_mc and has_tag("skip_btag_weights", self.config_inst, self.dataset_inst, operator=any):
         self.uses |= {fill_btag_wp_count_hists}
         self.produces |= {fill_btag_wp_count_hists}
+    
+    if self.dataset_inst.is_mc and self.config_inst.x("lepton_gen_truth", False):
+        self.uses.add(lepton_gen_truth)
+        self.produces.add(lepton_gen_truth)
